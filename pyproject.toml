@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gb10-fused-rope-qknorm"
+version = "0.1.0"
+description = "Compiler-traceable fused Q/K RMSNorm + NeoX half-split RoPE Triton kernel (Fwd + persistent Bwd) for NVIDIA GB10 (sm_121)."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = ["torch>=2.6"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[tool.setuptools.packages.find]
+include = ["gb10_rope_qknorm*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
