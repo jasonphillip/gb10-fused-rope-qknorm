@@ -156,6 +156,57 @@ class TestFusedRopeQKNorm(unittest.TestCase):
             rtol_dw=5e-5,
         )
 
+    def test_unsupported_d96_fallback_matches_eager_and_documents_bf16_rounding(self) -> None:
+        torch.manual_seed(0)
+        q0 = torch.randn((2, 32, 8, 96), dtype=torch.bfloat16)
+        k0 = torch.randn((2, 32, 2, 96), dtype=torch.bfloat16)
+        wq0 = torch.ones((96,), dtype=torch.bfloat16)
+        wk0 = torch.ones((96,), dtype=torch.bfloat16)
+        dyq0 = torch.randn((2, 32, 8, 96), dtype=torch.bfloat16)
+        dyk0 = torch.randn((2, 32, 2, 96), dtype=torch.bfloat16)
+        cos, sin = build_rope_cache(32, 96, device="cpu", dtype=torch.bfloat16)
+
+        self.assertFalse(is_triton_k1_supported(q0, k0, wq0, wk0, cos, sin))
+        with self.assertRaisesRegex(RuntimeError, "allow_fallback=False"):
+            fused_rope_qknorm(q0, k0, wq0, wk0, cos, sin, allow_fallback=False)
+
+        q_fb = q0.clone().requires_grad_(True)
+        k_fb = k0.clone().requires_grad_(True)
+        wq_fb = wq0.clone().requires_grad_(True)
+        wk_fb = wk0.clone().requires_grad_(True)
+        yq_fb, yk_fb = fused_rope_qknorm(q_fb, k_fb, wq_fb, wk_fb, cos, sin, allow_fallback=True)
+        torch.autograd.backward([yq_fb, yk_fb], [dyq0, dyk0])
+
+        q_eg = q0.clone().requires_grad_(True)
+        k_eg = k0.clone().requires_grad_(True)
+        wq_eg = wq0.clone().requires_grad_(True)
+        wk_eg = wk0.clone().requires_grad_(True)
+        yq_eg, yk_eg = eager_rope_qknorm(q_eg, k_eg, wq_eg, wk_eg, cos, sin)
+        torch.autograd.backward([yq_eg, yk_eg], [dyq0, dyk0])
+
+        # Fallback semantics match unfused eager_rope_qknorm bit-for-bit in forward and backward
+        self.assertEqual(float((yq_fb - yq_eg).abs().max().item()), 0.0)
+        self.assertEqual(float((yk_fb - yk_eg).abs().max().item()), 0.0)
+        self.assertEqual(float((q_fb.grad - q_eg.grad).abs().max().item()), 0.0)
+        self.assertEqual(float((k_fb.grad - k_eg.grad).abs().max().item()), 0.0)
+        self.assertEqual(float((wq_fb.grad - wq_eg.grad).abs().max().item()), 0.0)
+        self.assertEqual(float((wk_fb.grad - wk_eg.grad).abs().max().item()), 0.0)
+
+        # Unfused BF16 fallback rounds 4 times in BF16 and exceeds the 0.01 single-rounding fused threshold
+        yqr, ykr = fp32_reference_rope_qknorm(
+            q0.float(), k0.float(), wq0.float(), wk0.float(), cos.float(), sin.float()
+        )
+        single_round_err = max(
+            float((yqr.to(torch.bfloat16).float() - yqr).abs().max().item()),
+            float((ykr.to(torch.bfloat16).float() - ykr).abs().max().item()),
+        )
+        unfused_bf16_err = max(
+            float((yq_fb.float() - yqr).abs().max().item()),
+            float((yk_fb.float() - ykr).abs().max().item()),
+        )
+        self.assertLessEqual(single_round_err, 1.0e-2)
+        self.assertGreater(unfused_bf16_err, 1.0e-2)
+
     def test_validation_errors_are_never_hidden_by_fallback(self) -> None:
         cos, sin = build_rope_cache(16, 64, device="cpu", dtype=torch.float32)
 

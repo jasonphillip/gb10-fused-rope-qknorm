@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Reproducible standalone microbenchmark (5 Transformer shapes) & full-training A/C comparison."""
+"""Standalone 5-shape operator microbenchmark and synthetic 2-arm training companion fixture.
+
+Scope note:
+  - `--suite shapes` reproduces the 5-shape forward+backward operator microbenchmark (hot-queued and 32 MiB L2-flushed).
+  - `--suite train` runs a self-contained synthetic 2-arm (`A` vs `C`) Transformer fixture (`F.scaled_dot_product_attention`,
+    single fused `AdamW`, synthetic random token IDs). It does NOT reproduce the 9-trial `BenchmarkCausalLM`
+    (`FlexAttention` + `Muon` + real BPE-2048 Python dataset) case study; use `benchmarks/verify_case_study_table.py`
+    to verify and rebuild the 9-trial case-study tables from `results/gb10_sm121_training_trials.jsonl`.
+"""
 from __future__ import annotations
 
 import argparse
@@ -347,14 +355,29 @@ def run_train_suite(reps: int, steps: int, warmup: int) -> dict[str, Any]:
                 if proc.returncode != 0:
                     raise RuntimeError(proc.stderr)
                 trials.append(json.loads(out_f.read_text(encoding="utf-8")))
-        return {"Note": "Synthetic random-token standalone reproducer fixture", "trials": trials}
+        return {
+            "workload_type": "synthetic_substitute_fixture_not_case_study_reproduction",
+            "note": (
+                "Self-contained synthetic random-token 2-arm (A vs C) companion fixture using "
+                "F.scaled_dot_product_attention + AdamW. Not an exact reproduction of the 9-trial "
+                "FlexAttention + Muon + BPE-2048 Python case study in CASE_STUDY.md."
+            ),
+            "trials": trials,
+        }
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Reproducible GB10 K1 microbenchmark and training comparison.")
-    ap.add_argument("--suite", choices=("shapes", "train"), default="shapes")
+    ap = argparse.ArgumentParser(
+        description="Standalone GB10 K1 5-shape operator microbenchmark and synthetic A/C training fixture."
+    )
+    ap.add_argument(
+        "--suite",
+        choices=("shapes", "train"),
+        default="shapes",
+        help="'shapes' runs the 5-shape Fwd+Bwd operator microbenchmark; 'train' runs a synthetic A/C substitute fixture.",
+    )
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--steps", type=int, default=100)
     ap.add_argument("--warmup", type=int, default=10)
