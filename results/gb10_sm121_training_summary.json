@@ -9,11 +9,11 @@
     "model": "6-layer Causal Transformer (22,551,808 params, d_model=512, n_heads=8, head_dim=64, d_ff=1536, vocab_size=2048, seq_len=512, BF16 compute + FP32 master weights, FlexAttention, Muon NS-5 + fused AdamW)",
     "dataset": "Real BPE-2048 tokenized permissive Python code (4,096 non-overlapping 513-token training windows across 20 repositories; 256 held-out validation windows across 3 disjoint repositories)",
     "protocol": "200 optimizer updates (10 warmup + 190 steady = 1,228,800 total tokens / 1,167,360 warm tokens, batch_size=12), 3 matched repetitions (seeds 101, 102, 103) in 3x3 Latin-square rotated execution order, fresh subprocesses with isolated empty Triton and TorchInductor caches per trial, pinned H2D data delivery included in every timed step.",
-    "reproduction_boundary": "Exact 9-trial measurements ran in an external private training caller (BenchmarkCausalLM with FlexAttention + compiled Muon NS-5 + fused AdamW + 3-mode K1 switch) driven by a private subprocess harness on a local pre-tokenized BPE-2048 Python dataset; those external files are not distributed here. All tables and paired calculations rebuild directly on CPU from results/gb10_sm121_training_trials.jsonl via benchmarks/verify_case_study_table.py.",
+    "reproduction_boundary": "Exact 9-trial measurements ran in an external private training caller (BenchmarkCausalLM with FlexAttention + compiled Muon NS-5 + fused AdamW + three-mode QK-RMSNorm + RoPE switch) driven by a private subprocess harness on a local pre-tokenized BPE-2048 Python dataset; those external files are not distributed here. All tables and paired calculations rebuild directly on CPU from results/gb10_sm121_training_trials.jsonl via benchmarks/verify_case_study_table.py.",
     "configurations": {
       "A_compiled_pytorch": "Standard torch.compile(mode='default') across entire model (unfused PyTorch F.rms_norm + RoPE)",
-      "B_k1_original_disable": "Only K1 switched to original @torch.compiler.disable + autograd.Function (.contiguous() copies)",
-      "C_k1_verified_triton_op": "Only K1 switched to joint revision: torch.library.triton_op + wrap_triton registration and zero-copy 4D-strided indexing (0 graph breaks)"
+      "B_k1_original_disable": "Only QK-RMSNorm + RoPE switched to old integration: @torch.compiler.disable + autograd.Function (.contiguous() copies)",
+      "C_k1_verified_triton_op": "Only QK-RMSNorm + RoPE switched to revised integration: torch.library.triton_op + wrap_triton registration and zero-copy 4D-strided indexing (0 graph breaks)"
     },
     "timing_definitions": {
       "setup_before_step0_sec": "Model/optimizer construction, identical weight init, RoPE cache build, and lazy torch.compile wrapping before step 0.",

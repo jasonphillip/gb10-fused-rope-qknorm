@@ -1,0 +1,32 @@
+# Standard-library CPU check for the sanitized 9-trial training log and paired statistics.
+# Note: This workflow runs on CPU-only GitHub-hosted runners and is NOT GPU kernel CI.
+name: CPU Case-Study Table Validator (Stdlib Only)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-case-study-table-cpu:
+    name: Validate 9-Row Training Table & Paired Arithmetic (CPU Stdlib)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (standard library only)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Rebuild and validate 9-trial training tables and summary JSON
+        run: python3 benchmarks/verify_case_study_table.py
+
+      - name: Run stdlib case-study table unit test
+        run: python3 -m unittest tests/test_case_study_table.py -v

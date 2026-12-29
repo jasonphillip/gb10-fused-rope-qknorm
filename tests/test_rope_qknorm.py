@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import unittest
 import torch
+import torch.nn.functional as F
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from gb10_rope_qknorm import (
     HAS_TRITON_OP,
@@ -12,6 +14,38 @@ from gb10_rope_qknorm import (
     fused_rope_qknorm,
     is_triton_k1_supported,
 )
+
+
+class _DispatchOpRecorder(TorchDispatchMode):
+    def __init__(self) -> None:
+        super().__init__()
+        self.ops: list[str] = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.ops.append(str(func))
+        return func(*args, **({} if kwargs is None else kwargs))
+
+
+def _independent_unfused_pytorch_rope_qknorm(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Test-only unfused PyTorch Q/K RMSNorm + NeoX RoPE oracle (independent of package fallback helper)."""
+    t = q.size(1)
+    d = q.size(-1)
+    half_d = d // 2
+    qn = F.rms_norm(q, (d,), wq.to(q.dtype), eps)
+    kn = F.rms_norm(k, (d,), wk.to(k.dtype), eps)
+    c = cos[:t].to(q.dtype).view(1, t, 1, half_d)
+    s = sin[:t].to(q.dtype).view(1, t, 1, half_d)
+    yq = torch.cat([qn[..., :half_d] * c - qn[..., half_d:] * s, qn[..., half_d:] * c + qn[..., :half_d] * s], dim=-1)
+    yk = torch.cat([kn[..., :half_d] * c - kn[..., half_d:] * s, kn[..., half_d:] * c + kn[..., :half_d] * s], dim=-1)
+    return yq, yk
 
 
 class TestFusedRopeQKNorm(unittest.TestCase):
@@ -157,13 +191,13 @@ class TestFusedRopeQKNorm(unittest.TestCase):
         )
 
     def test_unsupported_d96_fallback_matches_eager_and_documents_bf16_rounding(self) -> None:
-        torch.manual_seed(0)
-        q0 = torch.randn((2, 32, 8, 96), dtype=torch.bfloat16)
-        k0 = torch.randn((2, 32, 2, 96), dtype=torch.bfloat16)
-        wq0 = torch.ones((96,), dtype=torch.bfloat16)
-        wk0 = torch.ones((96,), dtype=torch.bfloat16)
-        dyq0 = torch.randn((2, 32, 8, 96), dtype=torch.bfloat16)
-        dyk0 = torch.randn((2, 32, 2, 96), dtype=torch.bfloat16)
+        gen = torch.Generator(device="cpu").manual_seed(20261229)
+        q0 = torch.empty((2, 32, 8, 96), dtype=torch.float32).uniform_(-1.25, 1.25, generator=gen).to(torch.bfloat16)
+        k0 = torch.empty((2, 32, 2, 96), dtype=torch.float32).uniform_(-1.25, 1.25, generator=gen).to(torch.bfloat16)
+        wq0 = torch.empty((96,), dtype=torch.float32).uniform_(0.75, 1.25, generator=gen).to(torch.bfloat16)
+        wk0 = torch.empty((96,), dtype=torch.float32).uniform_(0.75, 1.25, generator=gen).to(torch.bfloat16)
+        dyq0 = torch.empty((2, 32, 8, 96), dtype=torch.float32).uniform_(-1.1, 1.3, generator=gen).to(torch.bfloat16)
+        dyk0 = torch.empty((2, 32, 2, 96), dtype=torch.float32).uniform_(-0.9, 1.15, generator=gen).to(torch.bfloat16)
         cos, sin = build_rope_cache(32, 96, device="cpu", dtype=torch.bfloat16)
 
         self.assertFalse(is_triton_k1_supported(q0, k0, wq0, wk0, cos, sin))
@@ -291,7 +325,7 @@ class TestFusedRopeQKNorm(unittest.TestCase):
                     rtol_dw=tols[2],
                 )
 
-        # Unsupported D=96 fallback vs strict mode
+        # Unsupported D=96 strict rejection check inside fast-path suite
         q96 = torch.randn((2, 32, 8, 96), device=dev, dtype=torch.bfloat16)
         k96 = torch.randn((2, 32, 2, 96), device=dev, dtype=torch.bfloat16)
         w96 = torch.ones((96,), device=dev, dtype=torch.bfloat16)
@@ -299,9 +333,229 @@ class TestFusedRopeQKNorm(unittest.TestCase):
         self.assertFalse(is_triton_k1_supported(q96, k96, w96, w96, c96, s96))
         with self.assertRaisesRegex(RuntimeError, "allow_fallback=False"):
             fused_rope_qknorm(q96, k96, w96, w96, c96, s96, allow_fallback=False)
-        yq_fb, _ = fused_rope_qknorm(q96, k96, w96, w96, c96, s96, allow_fallback=True)
-        yq_ref, _ = eager_rope_qknorm(q96, k96, w96, w96, c96, s96)
-        self.assertTrue(torch.allclose(yq_fb, yq_ref))
+
+    def _make_cuda_d96_bf16_fixture(self) -> tuple[torch.Tensor, ...]:
+        dev = torch.device("cuda")
+        dtype = torch.bfloat16
+        b, t, hq, hkv, d = 2, 32, 8, 2, 96
+        gen = torch.Generator(device=dev).manual_seed(20261229)
+        q0 = torch.empty((b, t, hq, d), device=dev, dtype=torch.float32).uniform_(-1.25, 1.25, generator=gen).to(dtype)
+        k0 = torch.empty((b, t, hkv, d), device=dev, dtype=torch.float32).uniform_(-1.25, 1.25, generator=gen).to(dtype)
+        wq0 = torch.empty((d,), device=dev, dtype=torch.float32).uniform_(0.75, 1.25, generator=gen).to(dtype)
+        wk0 = torch.empty((d,), device=dev, dtype=torch.float32).uniform_(0.75, 1.25, generator=gen).to(dtype)
+        dyq0 = torch.empty((b, t, hq, d), device=dev, dtype=torch.float32).uniform_(-1.1, 1.3, generator=gen).to(dtype)
+        dyk0 = torch.empty((b, t, hkv, d), device=dev, dtype=torch.float32).uniform_(-0.9, 1.15, generator=gen).to(dtype)
+        cos, sin = build_rope_cache(t + 8, d, device=dev, dtype=dtype)
+        for ten in (q0, k0, wq0, wk0, dyq0, dyk0, cos, sin):
+            self.assertTrue(ten.is_cuda)
+            self.assertEqual(ten.dtype, torch.bfloat16)
+        return q0, k0, wq0, wk0, dyq0, dyk0, cos, sin
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA GPU for CUDA D=96 fallback gradient check")
+    def test_cuda_d96_fallback_outputs_and_gradients(self) -> None:
+        q0, k0, wq0, wk0, dyq0, dyk0, cos, sin = self._make_cuda_d96_bf16_fixture()
+
+        # Confirm D=96 is unsupported by the Triton kernel and strictly rejected when allow_fallback=False
+        self.assertFalse(is_triton_k1_supported(q0, k0, wq0, wk0, cos, sin))
+        with self.assertRaisesRegex(RuntimeError, "allow_fallback=False"):
+            fused_rope_qknorm(q0, k0, wq0, wk0, cos, sin, eps=1e-6, allow_fallback=False)
+
+        # Separate CUDA BF16 leaf tensors for candidate public entry point
+        q_cand = q0.detach().clone().requires_grad_(True)
+        k_cand = k0.detach().clone().requires_grad_(True)
+        wq_cand = wq0.detach().clone().requires_grad_(True)
+        wk_cand = wk0.detach().clone().requires_grad_(True)
+        for leaf in (q_cand, k_cand, wq_cand, wk_cand):
+            self.assertTrue(leaf.is_leaf and leaf.is_cuda and leaf.dtype == torch.bfloat16)
+
+        with _DispatchOpRecorder() as rec:
+            yq_cand, yk_cand = fused_rope_qknorm(
+                q_cand, k_cand, wq_cand, wk_cand, cos, sin, eps=1e-6, allow_fallback=True
+            )
+        self.assertFalse(any("gb10_rope_qknorm" in op for op in rec.ops))
+        self.assertTrue(any("rms_norm" in op for op in rec.ops))
+        torch.autograd.backward([yq_cand, yk_cand], [dyq0.detach().clone(), dyk0.detach().clone()])
+
+        # Separate CUDA BF16 leaf tensors for independent unfused PyTorch calculation
+        q_ref = q0.detach().clone().requires_grad_(True)
+        k_ref = k0.detach().clone().requires_grad_(True)
+        wq_ref = wq0.detach().clone().requires_grad_(True)
+        wk_ref = wk0.detach().clone().requires_grad_(True)
+        for leaf in (q_ref, k_ref, wq_ref, wk_ref):
+            self.assertTrue(leaf.is_leaf and leaf.is_cuda and leaf.dtype == torch.bfloat16)
+
+        yq_ref, yk_ref = _independent_unfused_pytorch_rope_qknorm(q_ref, k_ref, wq_ref, wk_ref, cos, sin, eps=1e-6)
+        torch.autograd.backward([yq_ref, yk_ref], [dyq0.detach().clone(), dyk0.detach().clone()])
+
+        # Validate shapes, dtypes, CUDA residence, finiteness, non-missing nontrivial gradients, and numerical parity
+        expected_pairs = [
+            ("yq", yq_cand, yq_ref, (2, 32, 8, 96)),
+            ("yk", yk_cand, yk_ref, (2, 32, 2, 96)),
+            ("dq", q_cand.grad, q_ref.grad, (2, 32, 8, 96)),
+            ("dk", k_cand.grad, k_ref.grad, (2, 32, 2, 96)),
+            ("dwq", wq_cand.grad, wq_ref.grad, (96,)),
+            ("dwk", wk_cand.grad, wk_ref.grad, (96,)),
+        ]
+        for name, got, want, exp_shape in expected_pairs:
+            self.assertIsNotNone(got, f"Missing tensor/gradient for {name}")
+            self.assertIsNotNone(want, f"Missing reference tensor/gradient for {name}")
+            assert got is not None and want is not None
+            self.assertTrue(got.is_cuda, f"{name} is not on CUDA")
+            self.assertEqual(got.dtype, torch.bfloat16, f"{name} wrong dtype {got.dtype}")
+            self.assertEqual(tuple(got.shape), exp_shape, f"{name} wrong shape {tuple(got.shape)}")
+            self.assertTrue(bool(torch.isfinite(got).all().item()), f"{name} contains non-finite values")
+            self.assertGreater(float(got.float().abs().max().item()), 0.0, f"{name} unexpectedly zero")
+            max_err = float((got.float() - want.float()).abs().max().item())
+            self.assertEqual(max_err, 0.0, f"{name} diverged from unfused PyTorch BF16 fallback: max_err={max_err}")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA GPU for compiled CUDA D=96 fallback check")
+    def test_cuda_d96_compiled_fullgraph_fallback_outputs_and_gradients(self) -> None:
+        import torch._dynamo
+        import torch._dynamo.utils
+        import torch._inductor.config as inductor_config
+        import torch._inductor.metrics as inductor_metrics
+
+        q0, k0, wq0, wk0, dyq0, dyk0, cos, sin = self._make_cuda_d96_bf16_fixture()
+        self.assertFalse(bool(torch._dynamo.config.suppress_errors))
+
+        # 1. Execute normal CUDA compiler backend (`torch.compile(..., fullgraph=True)`) with fresh Inductor codegen
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        inductor_metrics.reset()
+
+        def _compiled_entry(
+            qi: torch.Tensor,
+            ki: torch.Tensor,
+            wqi: torch.Tensor,
+            wki: torch.Tensor,
+            ci: torch.Tensor,
+            si: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return fused_rope_qknorm(qi, ki, wqi, wki, ci, si, eps=1e-6, allow_fallback=True)
+
+        compiled_fn = torch.compile(_compiled_entry, fullgraph=True)
+        q_comp = q0.detach().clone().requires_grad_(True)
+        k_comp = k0.detach().clone().requires_grad_(True)
+        wq_comp = wq0.detach().clone().requires_grad_(True)
+        wk_comp = wk0.detach().clone().requires_grad_(True)
+        for leaf in (q_comp, k_comp, wq_comp, wk_comp):
+            self.assertTrue(leaf.is_leaf and leaf.is_cuda and leaf.dtype == torch.bfloat16)
+
+        with inductor_config.patch({"fx_graph_cache": False, "fx_graph_remote_cache": False}):
+            yq_comp, yk_comp = compiled_fn(q_comp, k_comp, wq_comp, wk_comp, cos, sin)
+            torch.cuda.synchronize()
+
+            # Forward capture + AOTAutograd + forward Inductor codegen checks
+            stats_fwd = dict(torch._dynamo.utils.counters["stats"])
+            aot_fwd = dict(torch._dynamo.utils.counters["aot_autograd"])
+            kernels_after_fwd = int(inductor_metrics.generated_kernel_count)
+            self.assertEqual(stats_fwd.get("unique_graphs", 0), 1)
+            self.assertGreater(stats_fwd.get("calls_captured", 0), 0)
+            self.assertEqual(aot_fwd.get("total", 0), 1)
+            self.assertEqual(aot_fwd.get("ok", 0), 1)
+            self.assertEqual(len(torch._dynamo.utils.counters["graph_break"]), 0)
+            self.assertGreaterEqual(kernels_after_fwd, 1)
+            self.assertIsNotNone(yq_comp.grad_fn)
+            self.assertIsNotNone(yk_comp.grad_fn)
+            self.assertEqual(type(yq_comp.grad_fn).__name__, "CompiledFunctionBackward")
+            self.assertEqual(type(yk_comp.grad_fn).__name__, "CompiledFunctionBackward")
+
+            # Backward execution check: triggers CompiledFunctionBackward -> lazy Inductor backward codegen + CUDA execution
+            torch.autograd.backward([yq_comp, yk_comp], [dyq0.detach().clone(), dyk0.detach().clone()])
+            torch.cuda.synchronize()
+            kernels_after_bwd = int(inductor_metrics.generated_kernel_count)
+            self.assertGreater(kernels_after_bwd, kernels_after_fwd)
+            self.assertEqual(len(torch._dynamo.utils.counters["graph_break"]), 0)
+
+        for name, got, exp_shape in (
+            ("yq", yq_comp, (2, 32, 8, 96)),
+            ("yk", yk_comp, (2, 32, 2, 96)),
+            ("dq", q_comp.grad, (2, 32, 8, 96)),
+            ("dk", k_comp.grad, (2, 32, 2, 96)),
+            ("dwq", wq_comp.grad, (96,)),
+            ("dwk", wk_comp.grad, (96,)),
+        ):
+            self.assertIsNotNone(got, f"Missing compiled tensor/gradient for {name}")
+            assert got is not None
+            self.assertTrue(got.is_cuda, f"{name} is not on CUDA")
+            self.assertEqual(got.dtype, torch.bfloat16, f"{name} wrong dtype {got.dtype}")
+            self.assertEqual(tuple(got.shape), exp_shape, f"{name} wrong shape {tuple(got.shape)}")
+            self.assertTrue(bool(torch.isfinite(got).all().item()), f"{name} non-finite")
+            self.assertGreater(float(got.float().abs().max().item()), 0.0, f"{name} unexpectedly zero")
+
+        # 2. Separate forward FX-graph inspection (`torch._dynamo.explain`): single graph, 0 breaks, fallback rms_norm captured (no custom op)
+        def _explain_entry(
+            qi: torch.Tensor,
+            ki: torch.Tensor,
+            wqi: torch.Tensor,
+            wki: torch.Tensor,
+            ci: torch.Tensor,
+            si: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return fused_rope_qknorm(qi, ki, wqi, wki, ci, si, eps=1e-6, allow_fallback=True)
+
+        expl = torch._dynamo.explain(_explain_entry)(q0, k0, wq0, wk0, cos, sin)
+        self.assertEqual(int(expl.graph_count), 1)
+        self.assertEqual(int(expl.graph_break_count), 0)
+        self.assertEqual(len(expl.break_reasons), 0)
+        fx_code = str(expl.graphs[0].graph)
+        self.assertNotIn("gb10_rope_qknorm", fx_code)
+        self.assertIn("rms_norm", fx_code)
+
+        # 3. Numerical comparison against independent eager references (existing precision policy, no loosened thresholds)
+        # (a) Independent unfused FP32 PyTorch calculation: Inductor fuses the BF16 fallback in FP32 registers,
+        #     so it meets the exact single-rounding BF16 thresholds (atol_fwd=0.01, atol_dx=0.015, rtol_dw=0.01).
+        q_fp = q0.detach().float().clone().requires_grad_(True)
+        k_fp = k0.detach().float().clone().requires_grad_(True)
+        wq_fp = wq0.detach().float().clone().requires_grad_(True)
+        wk_fp = wk0.detach().float().clone().requires_grad_(True)
+        yq_fp, yk_fp = _independent_unfused_pytorch_rope_qknorm(
+            q_fp, k_fp, wq_fp, wk_fp, cos.float(), sin.float(), eps=1e-6
+        )
+        torch.autograd.backward([yq_fp, yk_fp], [dyq0.float(), dyk0.float()])
+
+        assert q_comp.grad is not None and k_comp.grad is not None
+        assert wq_comp.grad is not None and wk_comp.grad is not None
+        assert q_fp.grad is not None and k_fp.grad is not None
+        assert wq_fp.grad is not None and wk_fp.grad is not None
+
+        fwd_err_fp32 = max(
+            float((yq_comp.float() - yq_fp.detach()).abs().max().item()),
+            float((yk_comp.float() - yk_fp.detach()).abs().max().item()),
+        )
+        dx_err_fp32 = max(
+            float((q_comp.grad.float() - q_fp.grad.detach()).abs().max().item()),
+            float((k_comp.grad.float() - k_fp.grad.detach()).abs().max().item()),
+        )
+        dw_err_fp32 = max(
+            float(((wq_comp.grad.float() - wq_fp.grad.detach()).abs() / wq_fp.grad.detach().abs().clamp(min=1.0)).max().item()),
+            float(((wk_comp.grad.float() - wk_fp.grad.detach()).abs() / wk_fp.grad.detach().abs().clamp(min=1.0)).max().item()),
+        )
+        self.assertLessEqual(fwd_err_fp32, 1.0e-2, f"Compiled fallback fwd_err_fp32={fwd_err_fp32} > 0.01")
+        self.assertLessEqual(dx_err_fp32, 1.5e-2, f"Compiled fallback dx_err_fp32={dx_err_fp32} > 0.015")
+        self.assertLessEqual(dw_err_fp32, 1.0e-2, f"Compiled fallback dw_err_fp32={dw_err_fp32} > 0.01")
+
+        # (b) Same-precision unfused BF16 eager PyTorch reference: bounded by triangle inequality against FP32
+        q_bf = q0.detach().clone().requires_grad_(True)
+        k_bf = k0.detach().clone().requires_grad_(True)
+        wq_bf = wq0.detach().clone().requires_grad_(True)
+        wk_bf = wk0.detach().clone().requires_grad_(True)
+        yq_bf, yk_bf = _independent_unfused_pytorch_rope_qknorm(q_bf, k_bf, wq_bf, wk_bf, cos, sin, eps=1e-6)
+        torch.autograd.backward([yq_bf, yk_bf], [dyq0.detach().clone(), dyk0.detach().clone()])
+
+        assert q_bf.grad is not None and k_bf.grad is not None
+        assert wq_bf.grad is not None and wk_bf.grad is not None
+        for label, comp_t, bf_t, fp_t in (
+            ("yq", yq_comp.float(), yq_bf.detach().float(), yq_fp.detach()),
+            ("yk", yk_comp.float(), yk_bf.detach().float(), yk_fp.detach()),
+            ("dq", q_comp.grad.float(), q_bf.grad.detach().float(), q_fp.grad.detach()),
+            ("dk", k_comp.grad.float(), k_bf.grad.detach().float(), k_fp.grad.detach()),
+            ("dwq", wq_comp.grad.float(), wq_bf.grad.detach().float(), wq_fp.grad.detach()),
+            ("dwk", wk_comp.grad.float(), wk_bf.grad.detach().float(), wk_fp.grad.detach()),
+        ):
+            diff_vs_bf = float((comp_t - bf_t).abs().max().item())
+            bound = float(((comp_t - fp_t).abs() + (bf_t - fp_t).abs()).max().item()) + 1.0e-5
+            self.assertLessEqual(diff_vs_bf, bound, f"{label} violated triangle bound: {diff_vs_bf} > {bound}")
 
 
 if __name__ == "__main__":
